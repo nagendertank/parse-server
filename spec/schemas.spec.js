@@ -3349,6 +3349,199 @@ describe('schemas', () => {
       });
     });
 
+    it_only_db('mongo')(
+      'creates the physical index on the storage key when indexing a pointer field',
+      async () => {
+        await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          method: 'POST',
+          headers: masterKeyHeaders,
+          json: true,
+          body: {},
+        });
+        const response = await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          method: 'PUT',
+          headers: masterKeyHeaders,
+          json: true,
+          body: {
+            fields: {
+              aPointer: { type: 'Pointer', targetClass: 'NewClass' },
+            },
+            indexes: {
+              pointer: { aPointer: 1 },
+            },
+          },
+        });
+        // The schema API keeps reporting the declared Parse field name
+        expect(response.data.indexes.pointer).toEqual({ aPointer: 1 });
+        // The physical index covers the storage key that queries run against
+        const indexes = await config.database.adapter.getIndexes('NewClass');
+        const pointerIndex = indexes.find(index => index.name === 'pointer');
+        expect(pointerIndex.key).toEqual({ _p_aPointer: 1 });
+
+        const target = new Parse.Object('NewClass');
+        await target.save();
+        const obj = new Parse.Object('NewClass');
+        obj.set('aPointer', target);
+        await obj.save();
+        const collection = await config.database.adapter._adaptiveCollection('NewClass');
+        const plan = await collection._mongoCollection
+          .find({ _p_aPointer: `NewClass$${target.id}` })
+          .explain('queryPlanner');
+        expect(JSON.stringify(plan.queryPlanner.winningPlan)).toContain('IXSCAN');
+      }
+    );
+
+    it_only_db('mongo')(
+      'creates the physical index on the storage key when indexing built-in fields',
+      async () => {
+        await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          method: 'POST',
+          headers: masterKeyHeaders,
+          json: true,
+          body: {
+            indexes: {
+              recency: { createdAt: 1, updatedAt: -1 },
+            },
+          },
+        });
+        const response = await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          headers: masterKeyHeaders,
+          json: true,
+        });
+        expect(response.data.indexes.recency).toEqual({ createdAt: 1, updatedAt: -1 });
+        const indexes = await config.database.adapter.getIndexes('NewClass');
+        const recencyIndex = indexes.find(index => index.name === 'recency');
+        expect(recencyIndex.key).toEqual({ _created_at: 1, _updated_at: -1 });
+      }
+    );
+
+    it_only_db('mongo')(
+      'keeps reporting declared index field names after indexes are re-synced from the database',
+      async () => {
+        await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          method: 'POST',
+          headers: masterKeyHeaders,
+          json: true,
+          body: {
+            fields: {
+              aPointer: { type: 'Pointer', targetClass: 'NewClass' },
+            },
+            indexes: {
+              pointer: { aPointer: 1 },
+              recency: { createdAt: 1 },
+            },
+          },
+        });
+        // Simulates the re-sync that runs on every server start
+        await config.database.adapter.updateSchemaWithIndexes();
+        await config.database.adapter.updateSchemaWithIndexes();
+        const response = await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          headers: masterKeyHeaders,
+          json: true,
+        });
+        expect(response.data.indexes.pointer).toEqual({ aPointer: 1 });
+        expect(response.data.indexes.recency).toEqual({ createdAt: 1 });
+        // Indexes created outside of Parse Server are still discovered as-is
+        await config.database.adapter.createIndex('NewClass', { _p_aPointer: 1, _created_at: -1 });
+        await config.database.adapter.updateSchemaWithIndexes();
+        const resynced = await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          headers: masterKeyHeaders,
+          json: true,
+        });
+        expect(resynced.data.indexes.pointer).toEqual({ aPointer: 1 });
+        expect(resynced.data.indexes['_p_aPointer_1__created_at_-1']).toEqual({
+          _p_aPointer: 1,
+          _created_at: -1,
+        });
+      }
+    );
+
+    it_only_db('mongo')(
+      'an index declared on objectId alone is satisfied by _id_ and stays declared',
+      async () => {
+        await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          method: 'POST',
+          headers: masterKeyHeaders,
+          json: true,
+          body: {
+            indexes: {
+              byId: { objectId: 1 },
+            },
+          },
+        });
+        // No physical index is created besides the built-in _id_
+        const indexes = await config.database.adapter.getIndexes('NewClass');
+        expect(indexes.length).toEqual(1);
+        expect(indexes[0].name).toEqual('_id_');
+        // The declaration survives the startup index re-sync
+        await config.database.adapter.updateSchemaWithIndexes();
+        const response = await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          headers: masterKeyHeaders,
+          json: true,
+        });
+        expect(response.data.indexes.byId).toEqual({ objectId: 1 });
+        // And it can be deleted even though it has no physical index of its own
+        const deleted = await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          method: 'PUT',
+          headers: masterKeyHeaders,
+          json: true,
+          body: {
+            indexes: {
+              byId: { __op: 'Delete' },
+            },
+          },
+        });
+        expect(deleted.data.indexes.byId).toBeUndefined();
+      }
+    );
+
+    it_only_db('mongo')(
+      'an index declared on ACL keeps its current behavior and reporting',
+      async () => {
+        await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          method: 'POST',
+          headers: masterKeyHeaders,
+          json: true,
+          body: {},
+        });
+        const response = await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          method: 'PUT',
+          headers: masterKeyHeaders,
+          json: true,
+          body: {
+            indexes: {
+              acl: { ACL: 1 },
+            },
+          },
+        });
+        // ACL has no single storage key (it is stored as the _rperm and
+        // _wperm arrays), so the declaration is passed through unchanged
+        expect(response.data.indexes.acl).toEqual({ ACL: 1 });
+        const indexes = await config.database.adapter.getIndexes('NewClass');
+        const aclIndex = indexes.find(index => index.name === 'acl');
+        expect(aclIndex.key).toEqual({ ACL: 1 });
+        await config.database.adapter.updateSchemaWithIndexes();
+        const resynced = await request({
+          url: 'http://localhost:8378/1/schemas/NewClass',
+          headers: masterKeyHeaders,
+          json: true,
+        });
+        expect(resynced.data.indexes.acl).toEqual({ ACL: 1 });
+      }
+    );
+
     it('lets you add multiple indexes', done => {
       request({
         url: 'http://localhost:8378/1/schemas/NewClass',

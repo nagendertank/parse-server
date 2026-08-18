@@ -74,6 +74,27 @@ const storageAdapterAllCollections = mongoAdapter => {
     });
 };
 
+// Indexes are declared and reported in Parse format (e.g. `pointerField`,
+// `createdAt`), but documents store those fields under adapter-internal keys
+// (e.g. `_p_pointerField`, `_created_at`). These helpers translate a declared
+// index key spec into the storage-format spec that must be sent to MongoDB so
+// the index actually covers the keys queries run against (see transformKey).
+const transformIndexKeySpec = (className, keySpec, fields) => {
+  const transformed = {};
+  Object.keys(keySpec).forEach(key => {
+    transformed[transformKey(className, key, { fields: fields || {} })] = keySpec[key];
+  });
+  return transformed;
+};
+
+const indexKeySpecsEqual = (a, b) => {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  return (
+    aKeys.length === bKeys.length && aKeys.every((key, i) => bKeys[i] === key && a[key] === b[key])
+  );
+};
+
 const convertParseSchemaToMongoSchema = ({ ...schema }) => {
   delete schema.fields._rperm;
   delete schema.fields._wperm;
@@ -370,7 +391,15 @@ export class MongoStorageAdapter implements StorageAdapter {
         );
       }
       if (field.__op === 'Delete') {
-        const promise = this.dropIndex(className, name);
+        // Tolerate a missing physical index so the declaration can always be
+        // removed; e.g. an index declared on `objectId` alone is satisfied by
+        // the built-in `_id_` index and has no physical index of its own.
+        const promise = this.dropIndex(className, name).catch(error => {
+          if (error && error.code === 27) {
+            return;
+          }
+          throw error;
+        });
         deletePromises.push(promise);
         delete existingIndexes[name];
       } else {
@@ -390,7 +419,7 @@ export class MongoStorageAdapter implements StorageAdapter {
         });
         existingIndexes[name] = field;
         insertedIndexes.push({
-          key: field,
+          key: transformIndexKeySpec(className, field, fields),
           name,
         });
       }
@@ -410,9 +439,14 @@ export class MongoStorageAdapter implements StorageAdapter {
       .catch(err => this.handleError(err));
   }
 
-  setIndexesFromMongo(className: string) {
-    return this.getIndexes(className)
-      .then(indexes => {
+  setIndexesFromMongo(className: string, schema: ?StorageClass) {
+    return Promise.all([
+      this.getIndexes(className),
+      schema ? Promise.resolve(schema) : this.getClass(className).catch(() => null),
+    ])
+      .then(([indexes, fetchedSchema]) => {
+        const declaredIndexes = (fetchedSchema && fetchedSchema.indexes) || {};
+        const fields = (fetchedSchema && fetchedSchema.fields) || {};
         indexes = indexes.reduce((obj, index) => {
           if (index.key._fts) {
             delete index.key._fts;
@@ -421,9 +455,33 @@ export class MongoStorageAdapter implements StorageAdapter {
               index.key[field] = 'text';
             }
           }
-          obj[index.name] = index.key;
+          // Keep the declared (Parse-format) key spec when it maps to this
+          // physical index, so schema responses keep reporting the field names
+          // that were submitted rather than adapter-internal storage keys.
+          const declared = declaredIndexes[index.name];
+          if (
+            declared &&
+            indexKeySpecsEqual(transformIndexKeySpec(className, declared, fields), index.key)
+          ) {
+            obj[index.name] = declared;
+          } else {
+            obj[index.name] = index.key;
+          }
           return obj;
         }, {});
+        // A declaration that translates to the built-in `_id_` key spec (e.g.
+        // an index on `objectId` alone) is satisfied by `_id_` without a
+        // physical index of its own; keep reporting it.
+        Object.keys(declaredIndexes).forEach(name => {
+          if (
+            !indexes[name] &&
+            indexKeySpecsEqual(transformIndexKeySpec(className, declaredIndexes[name], fields), {
+              _id: 1,
+            })
+          ) {
+            indexes[name] = declaredIndexes[name];
+          }
+        });
         return this._schemaCollection().then(schemaCollection =>
           schemaCollection.updateSchema(className, {
             $set: { '_metadata.indexes': indexes },
@@ -1265,7 +1323,7 @@ export class MongoStorageAdapter implements StorageAdapter {
     return this.getAllClasses()
       .then(classes => {
         const promises = classes.map(schema => {
-          return this.setIndexesFromMongo(schema.className);
+          return this.setIndexesFromMongo(schema.className, schema);
         });
         return Promise.all(promises);
       })

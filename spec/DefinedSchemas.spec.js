@@ -371,6 +371,45 @@ describe('DefinedSchemas', () => {
       expect(schema.indexes).toEqual(indexes);
     });
 
+    it_only_db('mongo')(
+      'should index the storage key of pointer fields and stay stable across runs',
+      async () => {
+        const server = await reconfigureServer();
+
+        const indexes = { pointer: { aPointer: 1 } };
+        const schemas = {
+          definitions: [
+            {
+              className: 'Test',
+              fields: { aPointer: { type: 'Pointer', targetClass: 'Test' } },
+              indexes,
+            },
+          ],
+        };
+        await new DefinedSchemas(schemas, server.config).execute();
+
+        let schema = await new Parse.Schema('Test').get();
+        cleanUpIndexes(schema);
+        expect(schema.indexes).toEqual(indexes);
+
+        const adapter = Config.get('test').database.adapter;
+        const physicalIndexes = await adapter.getIndexes('Test');
+        const pointerIndex = physicalIndexes.find(index => index.name === 'pointer');
+        expect(pointerIndex.key).toEqual({ _p_aPointer: 1 });
+
+        // A re-run combined with the startup index re-sync must not detect a
+        // difference and recreate the index
+        const dropIndex = spyOn(adapter, 'dropIndex').and.callThrough();
+        await adapter.updateSchemaWithIndexes();
+        await new DefinedSchemas(schemas, server.config).execute();
+        expect(dropIndex).not.toHaveBeenCalled();
+
+        schema = await new Parse.Schema('Test').get();
+        cleanUpIndexes(schema);
+        expect(schema.indexes).toEqual(indexes);
+      }
+    );
+
     it('should delete unknown indexes when keepUnknownIndexes is not set', async () => {
       const server = await reconfigureServer();
 
